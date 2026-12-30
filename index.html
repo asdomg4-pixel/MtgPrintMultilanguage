@@ -33,6 +33,10 @@ button.sec{background:transparent;color:var(--fg);border:1px solid var(--line)}
 .tile select{width:100%;min-width:0;font-size:.75rem}
 button:disabled{opacity:.5;cursor:default}
 progress{width:100%;height:14px;margin-top:6px}
+#drop{margin:14px 0;padding:16px;border:2px dashed var(--line);border-radius:10px;text-align:center;color:var(--mut)}
+#drop.over,body.dragging #drop{border-color:var(--acc);color:var(--fg)}
+#drop button{padding:8px 16px;font-size:.9rem;margin:0 4px}
+.tile .rm{width:100%;padding:4px;font-size:.75rem;font-weight:400}
 #log{margin-top:12px;max-height:220px;overflow:auto;font:13px/1.5 ui-monospace,monospace;color:var(--mut);white-space:pre-wrap}
 .warn{border:1px solid var(--line);background:var(--card);border-radius:10px;padding:10px 14px;font-size:.9rem;margin-bottom:18px;display:none}
 </style>
@@ -58,8 +62,20 @@ island</textarea>
   </label>
   <label><input type="checkbox" id="marks" checked> Segni di taglio</label>
   <label><input type="checkbox" id="lands" checked> Includi terre base</label></div>
+<div id="drop">
+  <p style="margin:0 0 10px">Trascina qui le tue immagini per stamparle come carte, oppure</p>
+  <button id="pick" class="sec" type="button">Scegli immagini…</button>
+  <button id="clearImgs" class="sec" type="button" hidden>Rimuovi tutte le immagini</button>
+  <input id="files" type="file" accept="image/*" multiple hidden>
+  <div class="row" style="justify-content:center;margin-bottom:0">
+    <label>Se le proporzioni non sono quelle di una carta
+      <select id="fit"><option value="cover">Riempi (ritaglia i bordi in eccesso)</option><option value="contain">Adatta (immagine intera, margini bianchi)</option><option value="stretch">Stira</option></select>
+    </label>
+  </div>
+</div>
 <div class="row"><button id="go">Genera PDF</button><button id="loadLast" class="sec" type="button" disabled>Carica ultimo mazzo</button></div>
 <div id="prints" class="grid"></div>
+<div id="customs" class="grid"></div>
 <progress id="bar" value="0" max="1" hidden></progress>
 <div id="log"></div>
 </main>
@@ -151,7 +167,7 @@ $('lands').onchange = schedulePrints;
 function refreshBadges() {
   const tot = {};
   for (const d of parse($('deck').value, true)) { const k = d.name.toLowerCase(); tot[k] = (tot[k] || 0) + d.qty; }
-  document.querySelectorAll('.tile').forEach(t => {
+  document.querySelectorAll('#prints .tile').forEach(t => {
     const q = tot[t.dataset.name.toLowerCase()] || 0;
     t.querySelector('.qb').textContent = '×' + q;
     t.querySelector('img').style.opacity = q ? 1 : .35;
@@ -439,6 +455,89 @@ async function localize(names, urls, lang) {
   }
 }
 
+// immagini importate dal computer: restano solo in memoria (si perdono ricaricando la pagina)
+let customs = []; // { key, name, url, img, qty }
+const loadImg = url => new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = url; });
+
+async function addImages(fileList) {
+  const files = [...fileList].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+  for (const file of files) {
+    const key = file.name + '|' + file.size + '|' + file.lastModified;
+    if (customs.some(c => c.key === key)) { log('Già importata: ' + file.name); continue; }
+    const url = URL.createObjectURL(file);
+    try {
+      const img = await loadImg(url);
+      if (!img.naturalWidth || !img.naturalHeight) throw new Error('vuota');
+      if (customs.some(c => c.key === key)) { URL.revokeObjectURL(url); continue; }
+      const c = { key, name: file.name.replace(/\.[^.]+$/, ''), url, img, qty: 1 };
+      customs.push(c);
+      addCustomTile(c);
+    } catch (e) { URL.revokeObjectURL(url); log('Immagine non leggibile: ' + file.name); }
+  }
+  $('clearImgs').hidden = !customs.length;
+}
+
+function addCustomTile(c) {
+  const t = document.createElement('div'); t.className = 'tile';
+  t.innerHTML = '<div class="iw" title="Metà alta: +1 copia · metà bassa: −1 copia"><img alt=""><span class="hv"></span><span class="qb"></span></div><b></b><button class="sec rm" type="button">Rimuovi</button>';
+  const iw = t.querySelector('.iw'), hv = t.querySelector('.hv'), img = t.querySelector('img'), qb = t.querySelector('.qb');
+  img.src = c.url;
+  t.querySelector('b').textContent = c.name; t.querySelector('b').title = c.name;
+  const badge = () => { qb.textContent = '×' + c.qty; img.style.opacity = c.qty ? 1 : .35; };
+  const isUp = e => { const r = iw.getBoundingClientRect(); return e.clientY < r.top + r.height / 2; };
+  iw.onmousemove = e => { const up = isUp(e); hv.textContent = up ? '+' : '−'; hv.style.top = up ? '25%' : '75%'; };
+  iw.onclick = e => { c.qty = Math.max(0, c.qty + (isUp(e) ? 1 : -1)); badge(); };
+  t.querySelector('.rm').onclick = () => {
+    customs = customs.filter(x => x !== c);
+    URL.revokeObjectURL(c.url); t.remove();
+    $('clearImgs').hidden = !customs.length;
+  };
+  // l'anteprima mostra lo stesso adattamento usato nel PDF
+  img.style.objectFit = fitCss();
+  img.style.background = '#fff';
+  badge();
+  $('customs').appendChild(t);
+}
+const fitCss = () => ({ cover: 'cover', contain: 'contain', stretch: 'fill' })[$('fit').value];
+
+// porta l'immagine alle proporzioni di una carta (63×88) e la converte in JPEG per il PDF
+function renderCustom(c) {
+  const W = $('qual').value === 'large' ? 744 : 496, H = Math.round(W * 88 / 63); // ~300 o ~200 dpi
+  const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+  const g = cv.getContext('2d');
+  g.fillStyle = '#fff'; g.fillRect(0, 0, W, H); // le zone trasparenti diventano bianche
+  g.imageSmoothingQuality = 'high';
+  const iw = c.img.naturalWidth, ih = c.img.naturalHeight, mode = $('fit').value;
+  let w = W, h = H;
+  if (mode !== 'stretch') {
+    const k = (mode === 'cover' ? Math.max : Math.min)(W / iw, H / ih);
+    w = iw * k; h = ih * k;
+  }
+  g.drawImage(c.img, (W - w) / 2, (H - h) / 2, w, h);
+  return cv.toDataURL('image/jpeg', .92);
+}
+
+$('pick').onclick = () => $('files').click();
+$('files').onchange = async e => { await addImages(e.target.files); e.target.value = ''; };
+$('clearImgs').onclick = () => {
+  customs.forEach(c => URL.revokeObjectURL(c.url));
+  customs = []; $('customs').innerHTML = ''; $('clearImgs').hidden = true;
+};
+$('fit').onchange = () => document.querySelectorAll('#customs img').forEach(i => { i.style.objectFit = fitCss(); });
+
+// trascinamento di file in un punto qualsiasi della pagina
+const hasFiles = e => e.dataTransfer && [...e.dataTransfer.types].includes('Files');
+let dragDepth = 0;
+const dragEnd = () => { dragDepth = 0; document.body.classList.remove('dragging'); };
+document.addEventListener('dragenter', e => { if (!hasFiles(e)) return; e.preventDefault(); dragDepth++; document.body.classList.add('dragging'); });
+document.addEventListener('dragover', e => { if (hasFiles(e)) e.preventDefault(); });
+document.addEventListener('dragleave', e => { if (hasFiles(e) && --dragDepth <= 0) dragEnd(); });
+document.addEventListener('drop', e => {
+  if (!hasFiles(e)) return;
+  e.preventDefault(); dragEnd();
+  addImages(e.dataTransfer.files);
+});
+
 function toDataURL(url) {
   return fetch(url).then(r => { if (!r.ok) throw new Error(r.status); return r.blob(); })
     .then(b => new Promise((res, rej) => { const f = new FileReader(); f.onload = () => res(f.result); f.onerror = rej; f.readAsDataURL(b); }));
@@ -448,7 +547,8 @@ $('go').onclick = async () => {
   const btn = $('go'); btn.disabled = true; $('log').textContent = ''; genRunning = true; // ferma il caricamento in background
   try {
     const deck = parse($('deck').value, $('lands').checked);
-    if (!deck.length) throw new Error('Lista vuota.');
+    const extra = customs.filter(c => c.qty > 0);
+    if (!deck.length && !extra.length) throw new Error('Lista vuota e nessuna immagine importata.');
     saveLast();
     const names = deck.map(d => d.name);
     log('Carte uniche: ' + names.length);
@@ -457,7 +557,7 @@ $('go').onclick = async () => {
     const urls = todo.length ? await fetchUrls(todo) : {};
     for (const n in picks) urls[n] = imgOf(picks[n]);
     bar.value = 1;
-    if ($('lang').value !== 'en') { log('Cerco le stampe in lingua (' + $('lang').value + ')…'); await localize(todo, urls, $('lang').value); }
+    if (todo.length && $('lang').value !== 'en') { log('Cerco le stampe in lingua (' + $('lang').value + ')…'); await localize(todo, urls, $('lang').value); }
     const imgs = {};
     const queue = [...new Set(names)];
     const worker = async () => {
@@ -478,12 +578,17 @@ $('go').onclick = async () => {
     const W = 63, H = 88, ox = (PW - 3 * W) / 2, oy = (PH - 3 * H) / 2;
     const doc = new jspdf.jsPDF({ unit: 'mm', format: [PW, PH] });
     const cards = deck.flatMap(d => Array(d.qty).fill(0).flatMap(() => (imgs[d.name] && imgs[d.name].length ? imgs[d.name].map((_, f) => ({ n: d.name, f })) : [{ n: d.name, f: 0 }])));
+    for (const c of extra) {
+      const data = renderCustom(c);
+      for (let k = 0; k < c.qty; k++) cards.push({ n: c.name, data });
+    }
     if (!cards.length) throw new Error('Nessuna carta da stampare (tutte le quantità sono 0).');
     for (let p = 0; p < cards.length; p += 9) {
       if (p) doc.addPage();
-      cards.slice(p, p + 9).forEach(({ n, f }, j) => {
+      cards.slice(p, p + 9).forEach(({ n, f, data }, j) => {
         const x = ox + (j % 3) * W, y = oy + Math.floor(j / 3) * H;
-        if (imgs[n] && imgs[n][f]) doc.addImage(imgs[n][f], 'JPEG', x, y, W, H);
+        const pic = data || (imgs[n] && imgs[n][f]);
+        if (pic) doc.addImage(pic, 'JPEG', x, y, W, H);
         else {
           doc.setDrawColor(150); doc.setLineWidth(.2); doc.rect(x, y, W, H);
           doc.setFont('helvetica', 'bold'); doc.setFontSize(14); doc.setTextColor(0);
